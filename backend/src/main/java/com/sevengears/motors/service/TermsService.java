@@ -91,6 +91,8 @@ public class TermsService {
     private final ServiceJobRepository jobRepo;
     private final ServiceUpdateRepository updateRepo;
     private final WhatsAppService whatsApp;
+    @org.springframework.beans.factory.annotation.Autowired @org.springframework.context.annotation.Lazy
+    private ServiceJobService jobService;
 
     public TermsService(TermsAcceptanceRepository repo, ServiceJobRepository jobRepo,
                         ServiceUpdateRepository updateRepo, WhatsAppService whatsApp) {
@@ -118,19 +120,37 @@ public class TermsService {
     /** Right after a job is created: one WhatsApp with "vehicle received + Job ID" and the T&C to accept. */
     @Transactional
     public Map<String, Object> sendOnJobCreated(Long jobId, String sentBy) throws Exception {
+        return sendWithAwaitingMessage(jobId, sentBy);
+    }
+
+    /**
+     * Sends the "vehicle received, Job ID, awaiting your acceptance" WhatsApp together with the T&C (text + PDF + poll),
+     * and marks the job's latest "Received – Awaiting Approval" timeline message as sent — the T&C are its attachment.
+     */
+    @Transactional
+    public Map<String, Object> sendWithAwaitingMessage(Long jobId, String sentBy) throws Exception {
         ServiceJob job = jobRepo.findById(jobId).orElseThrow(() -> new IllegalArgumentException("Job not found: " + jobId));
+        if (isAccepted(jobId)) throw new IllegalArgumentException("The customer has already accepted the Terms & Conditions for this job.");
         String phone = customerPhone(job);
+        for (TermsAcceptance old : repo.findByJobIdAndStatus(jobId, TermsAcceptance.Status.PENDING)) {
+            old.setStatus(TermsAcceptance.Status.SUPERSEDED);
+        }
         TermsAcceptance t = new TermsAcceptance();
         t.setJob(job);
         t.setToken("T-" + newToken());
         t.setSentBy(sentBy);
         t = repo.save(t);
         deliver(job, t, phone, Intro.JOB_CREATED);
-        // The job's first timeline entry ("Vehicle received…") is this WhatsApp — mark it as sent
-        updateRepo.findByServiceJobIdOrderByCreatedAtAsc(jobId).stream()
-                .filter(u -> "System".equals(u.getSentBy()))
-                .findFirst()
-                .ifPresent(u -> { u.setWhatsappSent(true); updateRepo.save(u); });
+        // The latest "Received – Awaiting Approval" timeline message went out as this WhatsApp — mark it as sent
+        List<ServiceUpdate> ups = updateRepo.findByServiceJobIdOrderByCreatedAtAsc(jobId);
+        for (int i = ups.size() - 1; i >= 0; i--) {
+            ServiceUpdate u = ups.get(i);
+            if (u.getStatus() == ServiceStatus.AWAITING_APPROVAL || u.getStatus() == ServiceStatus.RECEIVED) {
+                u.setWhatsappSent(true);
+                updateRepo.save(u);
+                break;
+            }
+        }
         return toMap(t);
     }
 
@@ -179,17 +199,14 @@ public class TermsService {
         if (intro == Intro.JOB_CREATED) {
             msg.append("✅ Your vehicle *").append(veh).append("* has been received at 7GEARS MOTORS.\n");
             msg.append("🧾 Job ID: *#").append(job.getJobNumber()).append("*\n\n");
-            msg.append("⏳ We are awaiting your acceptance of our Terms & Conditions to proceed with the work. Please read them below.\n\n");
+            msg.append("⏳ We are awaiting your acceptance of our Terms & Conditions to proceed with the work.\n\n");
         } else {
             msg.append(intro == Intro.REMINDER ? "Reminder: before we begin work on your vehicle *" : "Before we begin work on your vehicle *")
                .append(veh).append("* (Job #").append(job.getJobNumber())
-               .append("), please read and accept our repair terms.\n\n");
+               .append("), please read and accept our Terms & Conditions.\n\n");
         }
-        msg.append("*").append(REPAIR_TITLE).append("*\n");
-        for (int i = 0; i < REPAIR_CONDITIONS.size(); i++) msg.append(i + 1).append(". ").append(REPAIR_CONDITIONS.get(i)).append("\n");
-        msg.append("\n*").append(PARTS_TITLE).append("*\n");
-        for (int i = 0; i < PARTS_TERMS.size(); i++) msg.append(i + 1).append(". ").append(PARTS_TERMS.get(i)).append("\n");
-        msg.append("\n📎 The same terms are in the attached PDF.\n\n");
+        // The terms themselves go only in the attached PDF — the message stays short
+        msg.append("📎 Our Terms & Conditions are in the attached PDF.\n\n");
         msg.append("👇 Please tap *✅ I Accept* in the poll below so we can start work on your vehicle.\n\n");
         msg.append("Thank you,\n*7GEARS MOTORS*, Chennai");
 
@@ -224,9 +241,13 @@ public class TermsService {
         logEvent(job, (accepted ? "✅ Customer ACCEPTED the Terms & Conditions (via WhatsApp) — work may begin"
                                 : "❌ Customer DID NOT ACCEPT the Terms & Conditions (via WhatsApp) — do not begin work")
                 + "\nSent " + t.getSentAt().format(SHOW) + " · responded " + t.getRespondedAt().format(SHOW), "Customer");
+        // Accepted → the job moves on to Inspecting; that update goes out in this same reply so it arrives after the thank-you
+        String inspecting = accepted ? jobService.advanceToInspectingAfterTerms(job.getId(), false) : null;
         return accepted
                 ? "✅ Thank you! Your acceptance of our Terms & Conditions for " + job.getVehicle().getRegistrationNumber()
-                  + " (Job " + job.getJobNumber() + ") has been recorded. We will now begin work on your vehicle.\n\n*7GEARS MOTORS*"
+                  + " (Job " + job.getJobNumber() + ") has been recorded."
+                  + (inspecting != null ? "\n\n🔍 *Status: INSPECTING*\n" + inspecting : "")
+                  + "\n\n*7GEARS MOTORS*"
                 : "Noted — you have not accepted the Terms & Conditions for Job " + job.getJobNumber()
                   + ". We will not begin work. Our team will contact you shortly, or call us at +91 78260 47847.\n\n*7GEARS MOTORS*";
     }
@@ -254,6 +275,7 @@ public class TermsService {
         t = repo.save(t);
         logEvent(job, "✍️ Customer signed the Terms & Conditions in person — work may begin"
                 + (by != null ? "\nRecorded by " + by : "") + (cleanNote != null ? "\nNote: " + cleanNote : ""), "7Gears Team");
+        jobService.advanceToInspectingAfterTerms(jobId, true); // moves to Inspecting and sends that WhatsApp update
         return toMap(t);
     }
 
@@ -296,7 +318,7 @@ public class TermsService {
 
     private byte[] pdf(ServiceJob job, TermsAcceptance accepted) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Document doc = new Document(PageSize.A4, 40, 40, 36, 36);
+        Document doc = new Document(PageSize.A4, 36, 36, 26, 22); // everything fits on one A4 page
         PdfWriter.getInstance(doc, out);
         doc.open();
 
@@ -305,19 +327,19 @@ public class TermsService {
         Font label = new Font(Font.HELVETICA, 8, Font.BOLD, Color.GRAY);
         Font value = new Font(Font.HELVETICA, 10, Font.BOLD, BRAND_DARK);
         Font title = new Font(Font.HELVETICA, 11, Font.BOLD | Font.UNDERLINE, BRAND_DARK);
-        Font body = new Font(Font.HELVETICA, 9, Font.NORMAL, BRAND_DARK);
-        Font sign = new Font(Font.HELVETICA, 10, Font.BOLD, BRAND_DARK);
+        Font body = new Font(Font.HELVETICA, 8.6f, Font.NORMAL, BRAND_DARK);
+        Font sign = new Font(Font.HELVETICA, 9, Font.BOLD, BRAND_DARK);
 
         PdfPTable header = new PdfPTable(2);
         header.setWidthPercentage(100);
-        header.setWidths(new float[]{1.2f, 4f});
+        header.setWidths(new float[]{0.9f, 6f});
         PdfPCell logoCell = new PdfPCell();
         logoCell.setBorder(Rectangle.NO_BORDER);
         try {
             ClassPathResource logoRes = new ClassPathResource("static/logo.png");
             if (logoRes.exists()) {
                 Image logo = Image.getInstance(logoRes.getURL());
-                logo.scaleToFit(60, 60);
+                logo.scaleToFit(48, 48);
                 logoCell.addElement(logo);
             }
         } catch (Exception ignored) {}
@@ -332,10 +354,10 @@ public class TermsService {
 
         PdfPTable rule = new PdfPTable(1);
         rule.setWidthPercentage(100);
-        rule.setSpacingBefore(6);
-        rule.setSpacingAfter(8);
+        rule.setSpacingBefore(4);
+        rule.setSpacingAfter(6);
         PdfPCell rc = new PdfPCell();
-        rc.setFixedHeight(3);
+        rc.setFixedHeight(2.5f);
         rc.setBackgroundColor(BRAND_RED);
         rc.setBorder(Rectangle.NO_BORDER);
         rule.addCell(rc);
@@ -344,7 +366,7 @@ public class TermsService {
         PdfPTable jobInfo = new PdfPTable(4);
         jobInfo.setWidthPercentage(100);
         jobInfo.setWidths(new float[]{1f, 2f, 1f, 2f});
-        jobInfo.setSpacingAfter(10);
+        jobInfo.setSpacingAfter(4);
         Vehicle v = job.getVehicle();
         Customer c = v != null ? v.getCustomer() : null;
         pair(jobInfo, "JOB NO.", job.getJobNumber(), label, value);
@@ -365,15 +387,15 @@ public class TermsService {
     private void section(Document doc, String heading, List<String> lines, Font title, Font body) throws DocumentException {
         Paragraph h = new Paragraph(heading, title);
         h.setAlignment(Element.ALIGN_CENTER);
-        h.setSpacingBefore(6);
-        h.setSpacingAfter(6);
+        h.setSpacingBefore(4);
+        h.setSpacingAfter(5);
         doc.add(h);
         com.lowagie.text.List list = new com.lowagie.text.List(com.lowagie.text.List.ORDERED);
         list.setIndentationLeft(4);
         list.setSymbolIndent(16);
         for (String line : lines) {
-            ListItem li = new ListItem(line, body);
-            li.setSpacingAfter(3);
+            ListItem li = new ListItem(11f, line, body);
+            li.setSpacingAfter(2.5f);
             li.setAlignment(Element.ALIGN_JUSTIFIED);
             list.add(li);
         }
@@ -389,18 +411,18 @@ public class TermsService {
             p = new Paragraph("Signature of Customer / Authorized Representative", sign);
         }
         p.setAlignment(Element.ALIGN_RIGHT);
-        p.setSpacingBefore(10);
-        p.setSpacingAfter(8);
+        p.setSpacingBefore(14);
+        p.setSpacingAfter(4);
         doc.add(p);
     }
 
     private void pair(PdfPTable t, String l, String v, Font lf, Font vf) {
         PdfPCell a = new PdfPCell(new Phrase(l, lf));
         a.setBorder(Rectangle.NO_BORDER);
-        a.setPaddingBottom(4);
+        a.setPaddingBottom(2);
         PdfPCell b = new PdfPCell(new Phrase(v == null ? "-" : v, vf));
         b.setBorder(Rectangle.NO_BORDER);
-        b.setPaddingBottom(4);
+        b.setPaddingBottom(2);
         t.addCell(a);
         t.addCell(b);
     }

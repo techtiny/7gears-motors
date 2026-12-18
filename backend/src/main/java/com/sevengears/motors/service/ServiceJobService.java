@@ -134,9 +134,38 @@ public class ServiceJobService {
         update.setMessage(text);
         update.setSentBy(sentBy != null ? sentBy : "7Gears Team");
 
-        trySendWhatsApp(update, job, text);
+        // "Received – Awaiting Approval": the customer's WhatsApp is the Terms & Conditions message (text + PDF + poll),
+        // sent by the controller once this is saved — don't also send a plain status text.
+        boolean termsGoOut = (newStatus == ServiceStatus.AWAITING_APPROVAL || newStatus == ServiceStatus.RECEIVED)
+                && !termsService.isAccepted(job.getId());
+        if (!termsGoOut) trySendWhatsApp(update, job, text);
         updateRepository.save(update);
         return findById(id);
+    }
+
+    /**
+     * Once the customer accepts the Terms & Conditions, a job still at "Received – Awaiting Approval" moves to Inspecting.
+     * @param sendWhatsApp false when the caller delivers the Inspecting text itself (e.g. in the reply to the poll vote)
+     * @return the Inspecting message text, or null if the job wasn't at the awaiting stage
+     */
+    @Transactional
+    public String advanceToInspectingAfterTerms(Long jobId, boolean sendWhatsApp) {
+        ServiceJob job = jobRepository.findById(jobId)
+                .orElseThrow(() -> new RuntimeException("Service job not found: " + jobId));
+        if (job.getStatus() != ServiceStatus.AWAITING_APPROVAL && job.getStatus() != ServiceStatus.RECEIVED) return null;
+        job.setStatus(ServiceStatus.INSPECTING);
+        jobRepository.save(job);
+
+        String text = defaultMessage(ServiceStatus.INSPECTING, job.getJobNumber());
+        ServiceUpdate update = new ServiceUpdate();
+        update.setServiceJob(job);
+        update.setStatus(ServiceStatus.INSPECTING);
+        update.setMessage(text);
+        update.setSentBy("7Gears Team");
+        if (sendWhatsApp) trySendWhatsApp(update, job, text);
+        else update.setWhatsappSent(true);
+        updateRepository.save(update);
+        return text;
     }
 
     @Transactional

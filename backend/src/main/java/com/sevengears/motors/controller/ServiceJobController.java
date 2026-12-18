@@ -75,7 +75,19 @@ public class ServiceJobController {
     public ResponseEntity<ServiceJobDTO> updateStatus(@PathVariable Long id,
                                                        @RequestBody Map<String, String> body) {
         ServiceStatus status = ServiceStatus.valueOf(body.get("status"));
-        return ResponseEntity.ok(jobService.updateStatus(id, status, body.get("message"), body.get("sentBy")));
+        ServiceJobDTO dto = jobService.updateStatus(id, status, body.get("message"), body.get("sentBy"));
+        // Back to "Received – Awaiting Approval" without accepted T&C → send the T&C with that message
+        if ((status == ServiceStatus.AWAITING_APPROVAL || status == ServiceStatus.RECEIVED) && !termsService.isAccepted(id)) {
+            try {
+                termsService.sendWithAwaitingMessage(id, body.get("sentBy"));
+                dto = jobService.findById(id);
+                dto.setTermsSent(true);
+            } catch (Exception e) {
+                dto.setTermsSent(false);
+                dto.setTermsError(e.getMessage());
+            }
+        }
+        return ResponseEntity.ok(dto);
     }
 
     @PostMapping("/{id}/updates")

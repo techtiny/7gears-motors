@@ -176,7 +176,9 @@ export default function ServiceDetail() {
       setJob(r.data);
       setUpdates(r.data.updates || []);
       setShowStatusMenu(false);
-      toast.success(`Status → ${STATUS_LABEL[status]}`);
+      if (r.data?.termsSent === true) toast.success(`Status → ${STATUS_LABEL[status]} — Terms & Conditions sent to customer on WhatsApp`);
+      else if (r.data?.termsSent === false) toast(`Status → ${STATUS_LABEL[status]}, but the T&C WhatsApp failed${r.data?.termsError ? `: ${r.data.termsError}` : ''}`, { icon: '⚠️' });
+      else toast.success(`Status → ${STATUS_LABEL[status]}`);
     } catch (err) {
       toast.error(err?.response?.data?.message || 'Failed to update status');
     } finally {
@@ -199,6 +201,13 @@ export default function ServiceDetail() {
   if (!job)    return <div className="empty-state"><h3>Job not found</h3></div>;
 
   const nextStatus = NEXT_STATUS[job.status];
+  // Which timeline message carries the T&C attachment: the latest "Received – Awaiting Approval" one (else the first message)
+  const termsMsgIndex = (() => {
+    for (let k = updates.length - 1; k >= 0; k--) {
+      if ((updates[k].status === 'AWAITING_APPROVAL' || updates[k].status === 'RECEIVED') && updates[k].id != null) return k;
+    }
+    return updates.length > 0 ? 0 : -1;
+  })();
 
   return (
     <div>
@@ -241,9 +250,6 @@ export default function ServiceDetail() {
       <div style={{ marginBottom: 20 }}>
         <ImageGallery jobId={id} />
       </div>
-
-      {/* Terms & Conditions — must be accepted before work begins */}
-      <TermsApproval jobId={id} jobStatus={job.status} onChanged={loadJob} />
 
       {/* Material Consumed */}
       <div style={{ marginBottom: 20 }}>
@@ -425,6 +431,8 @@ export default function ServiceDetail() {
               )}
               {updates.map((u, i) => {
                 const isSystem = u.sentBy === 'System' || u.sentBy === '7Gears Team' || !u.sentBy;
+                // The Terms & Conditions ride along as the attachment of the latest "Received – Awaiting Approval" message
+                const isTermsMsg = i === termsMsgIndex;
                 const isPending = u.id == null;
                 return (
                   <div key={u.id ?? `opt-${i}`} style={{ display: 'flex', flexDirection: 'column', alignItems: isSystem ? 'flex-end' : 'flex-start' }}>
@@ -434,6 +442,7 @@ export default function ServiceDetail() {
                         <div className="wa-status-pill">{STATUS_LABEL[u.status] || u.status}</div>
                       )}
                       <div>{u.message}</div>
+                      {isTermsMsg && <TermsApproval jobId={id} jobStatus={job.status} onChanged={loadJob} refreshKey={updates.length} />}
                       <div className="wa-bubble-time">
                         {fmt(u.createdAt)}
                         {isPending
